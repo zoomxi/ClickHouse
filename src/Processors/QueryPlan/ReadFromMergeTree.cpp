@@ -2040,6 +2040,19 @@ static void capStreamsByReadBytes(
         log);
 }
 
+bool ReadFromMergeTree::canApplyTopKPartStatistics(const RangesInDataParts & parts) const
+{
+    return top_k_filter_info && top_k_filter_info->threshold_tracker
+        && !query_info.input_order_info
+        && parts.size() > 1
+        && context->getSettingsRef()[Setting::use_skip_indexes_on_data_read]
+        && MergeTreeDataSelectExecutor::canUseStatisticsForPartPruning(data, query_info, mutations_snapshot, context)
+        && !MergeTreeDataSelectExecutor::hasPendingAlterOrMetadataMutations(parts, mutations_snapshot)
+        && !isParallelReadingFromReplicas()
+        && indexes.has_value()
+        && MergeTreeDataSelectExecutor::isColumnEligibleForTopKStatistics(storage_snapshot->metadata, *top_k_filter_info);
+}
+
 Pipe ReadFromMergeTree::spreadMarkRangesAmongStreams(
     RangesInDataParts && parts_with_ranges,
     const MergeTreeIndexBuildContextPtr & index_build_context,
@@ -2243,6 +2256,16 @@ Pipe ReadFromMergeTree::spreadMarkRangesAmongStreams(
                 return std::make_shared<ExpressionTransform>(header, converting_expr);
             });
         return Pipe::unitePipes(std::move(pipes));
+    }
+
+    if (canApplyTopKPartStatistics(parts_with_ranges))
+    {
+        MergeTreeDataSelectExecutor::orderPartsByTopKStatistics(
+            parts_with_ranges,
+            storage_snapshot->metadata,
+            *top_k_filter_info,
+            settings[Setting::min_marks_per_part_to_load_statistics],
+            num_streams);
     }
 
     return read(std::move(parts_with_ranges),
@@ -4362,6 +4385,13 @@ ReadFromMergeTree::AnalysisResultPtr ReadFromMergeTree::selectRangesToRead(
         }
     }
 
+    if (!skip_index_analysis && !is_parallel_reading_from_replicas_ && !context_->canUseParallelReplicasOnFollower())
+    {
+        res_parts = MergeTreeDataSelectExecutor::filterPartsByTopKStatistics(
+            res_parts, metadata_snapshot, query_info_, mutations_snapshot, top_k_filter_info, result.sampling,
+            settings[Setting::min_marks_per_part_to_load_statistics], context_, log, result.index_stats);
+    }
+
     if (skip_index_analysis)
     {
         // Skip index analysis and return parts with all marks
@@ -6443,6 +6473,10 @@ void ReadFromMergeTree::initializePipeline(QueryPipelineBuilder & pipeline, [[ma
         }
     }
 
+    std::optional<String> top_k_stats_column;
+    if (canApplyTopKPartStatistics(result.parts_with_ranges))
+        top_k_stats_column = top_k_filter_info->column_name;
+
     /// Use a callback to isolate MergeTreeReader from JoinRuntimeFilter. The global row index descriptors get a predicate
     /// of their own (see `MergeTreeSkipIndexReader::read`).
     MergeTreeSkipIndexReader::DynamicPredicateBuilder dynamic_predicate_builder;
@@ -6543,8 +6577,8 @@ void ReadFromMergeTree::initializePipeline(QueryPipelineBuilder & pipeline, [[ma
             getLogger("MergeTreeSkipIndexReader"));
     }
 
-    /// Need a reader for the top-K primary key pruning as well; it has nothing to prune up front.
-    if (!skip_index_reader && top_k_primary_key_column_position)
+    /// Need a reader for top-K primary key or part-statistics pruning as well; it has nothing to prune up front.
+    if (!skip_index_reader && (top_k_primary_key_column_position || top_k_stats_column))
     {
         skip_index_reader = std::make_shared<MergeTreeSkipIndexReader>(
             UsefulSkipIndexes{},
@@ -6567,6 +6601,9 @@ void ReadFromMergeTree::initializePipeline(QueryPipelineBuilder & pipeline, [[ma
 
     if (skip_index_reader && top_k_primary_key_column_position)
         skip_index_reader->setTopKPrimaryKeyPruning(*top_k_primary_key_column_position, top_k_filter_info->threshold_tracker);
+
+    if (skip_index_reader && top_k_stats_column)
+        skip_index_reader->setTopKStatisticsPruning(*top_k_stats_column, top_k_filter_info->threshold_tracker);
 
     /// Account SelectedRanges / SelectedMarks here, once all reader-creation paths above have
     /// run. When a read-time skip-index reader is installed (the use_skip_indexes_on_data_read

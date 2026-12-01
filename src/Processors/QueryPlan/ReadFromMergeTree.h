@@ -103,6 +103,7 @@ struct TopKFilterInfo
     size_t num_sort_columns;
     size_t limit_n;
     int direction; /// 1 = ASC, -1 = DESC
+    int nulls_direction = 1; /// 1 = NULLS LAST (ASC) / NULLS FIRST (DESC), -1 = opposite
     bool where_clause;
     TopKThresholdTrackerPtr threshold_tracker;
 
@@ -974,6 +975,10 @@ private:
     /// ports is a part of the plan: the JOIN above consumes exactly one port per layer and pairs the
     /// ports of its two sides positionally (see `QueryPipelineBuilder::joinPipelinesYShapedByShards`).
     size_t getNumStreamsWhenNothingToRead(const AnalysisResult & result) const;
+
+    /// Whether part `basic` statistics may rank or skip parts for this top-K read. The reorder waits until
+    /// `spreadMarkRangesAmongStreams` knows how many streams will open parts together.
+    bool canApplyTopKPartStatistics(const RangesInDataParts & parts) const;
 
     Pipe spreadMarkRangesAmongStreams(
         RangesInDataParts && parts_with_ranges,
