@@ -1,15 +1,19 @@
 #include <Columns/ColumnConst.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Core/Field.h>
 #include <Core/NamesAndTypes.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/IDataType.h>
+#include <DataTypes/Serializations/SerializationArray.h>
+#include <DataTypes/Serializations/SerializationNullable.h>
+#include <DataTypes/Serializations/SerializationString.h>
 #include <Functions/IFunction.h>
 #include <Interpreters/ExpressionActions.h>
+#include <Interpreters/extractStringValueFilters.h>
 #include <Storages/Statistics/Statistics.h>
 #include <Storages/Statistics/StatisticsPartPruner.h>
 #include <Storages/StorageInMemoryMetadata.h>
 
-#include <map>
 #include <unordered_set>
 
 namespace DB
@@ -18,24 +22,50 @@ namespace DB
 namespace
 {
 
+/// Non-`Nullable` types whose column default (`''`, `[]`, `{}`) is the strict minimum of the domain
+/// and safe for `KeyCondition` range pruning. `FixedString` is excluded here because `KeyCondition`
+/// keeps over-length `String` constants (e.g. `'\0\0\0\0\0'` vs `FixedString(4)`) unstripped;
+/// `empty`/`notEmpty` on `FixedString` is handled directly in `tryMatchDefaultAtom`.
+bool hasDefaultCountDomainMinimum(const DataTypePtr & type)
+{
+    if (isNullableOrLowCardinalityNullable(type))
+        return false;
+
+    const WhichDataType which(removeLowCardinality(type));
+    return which.isString() || which.isArray() || which.isMap();
+}
+
+Field getColumnDefaultField(const DataTypePtr & type)
+{
+    auto inner_type = removeLowCardinality(type);
+    auto default_col = inner_type->createColumn();
+    default_col->insertDefault();
+    return (*default_col)[0];
+}
+
 /// Create a Range from statistics estimate for use in part pruning.
 /// MinMax statistics now store typed Field values, so we can directly construct Range
 /// without lossy Float64 conversions.
 ///
-/// NULL handling: a Nullable column's NULL values sort at POSITIVE_INFINITY. When the NULL
-/// count is known (`Basic` statistics on a nullable column), the range can be tightened:
-///   - null_count == 0: no NULLs in the part, the right bound is the real max;
-///   - null_count == rows_count: the part is all-NULL, represented by the [+inf, +inf] sentinel
-///     range (it intersects nothing except ranges that reach the NULL sentinel);
-///   - otherwise the right bound stays POSITIVE_INFINITY to cover possible NULLs.
+/// NULL and default-count handling:
+/// - A Nullable column's NULL values sort at POSITIVE_INFINITY. When the NULL count is known
+///   (`Basic` statistics on a nullable column), the range can be tightened:
+///     - null_count == 0: no NULLs in the part, the right bound is the real max (or (-inf, +inf));
+///     - null_count == rows_count: all-NULL part, represented by the [+inf, +inf] sentinel range;
+///     - otherwise the right bound stays POSITIVE_INFINITY to cover possible NULLs.
+/// - Non-`Nullable` `String`/`Array`/`Map` columns have no min/max, and their column default
+///   (`''`, `[]`, `{}`) is the strict minimum of the domain:
+///     - default_count == rows_count: singleton `[default, default]`;
+///     - default_count == 0: open left-bounded `(default, +inf)`.
 ///
 /// Returns std::nullopt when statistics are unavailable or corrupted,
 /// causing the caller to fall back to a whole-universe Range (no pruning).
-std::optional<Range> createRangeFromEstimate(const Estimate & estimate, bool is_nullable)
+std::optional<Range> createRangeFromEstimate(const Estimate & estimate, const DataTypePtr & type)
 {
     if (estimate.rows_count == 0)
         return std::nullopt;
 
+    const bool is_nullable = isNullableOrLowCardinalityNullable(type);
     const std::optional<UInt64> & null_count = estimate.estimated_null_count;
     if (null_count.has_value() && *null_count > estimate.rows_count)
         return std::nullopt;
@@ -66,13 +96,23 @@ std::optional<Range> createRangeFromEstimate(const Estimate & estimate, bool is_
     if (is_nullable && no_nulls)
         return Range::createWholeUniverseWithoutNull();
 
+    if (!is_nullable && hasDefaultCountDomainMinimum(type) && estimate.estimated_default_count.has_value()
+        && *estimate.estimated_default_count <= estimate.rows_count)
+    {
+        const UInt64 default_count = *estimate.estimated_default_count;
+        if (default_count == estimate.rows_count)
+            return Range(getColumnDefaultField(type));
+        if (default_count == 0)
+            return Range::createLeftBounded(getColumnDefaultField(type), /*left_included=*/ false);
+    }
+
     return std::nullopt;
 }
 
 /// Returns true when a column's statistics description can produce a numeric min/max range for
 /// part pruning: an explicit `MinMax` statistic, or `Basic` on a numeric/temporal column.
-/// Nullable non-numeric `Basic` statistics (NULL count only) are not sufficient on their own:
-/// `LIKE '%x%'` on `Nullable(String)` cannot use that count, and treating it as prunable would
+/// Count-only `Basic` statistics (NULL count or default count without min/max) are not sufficient
+/// on their own: predicates like `LIKE '%'` cannot use them, and treating them as prunable would
 /// load per-part statistics with no chance to prune.
 bool statisticsHasMinMaxForPartPruning(const ColumnStatisticsDescription & stats_desc)
 {
@@ -83,112 +123,181 @@ bool statisticsHasMinMaxForPartPruning(const ColumnStatisticsDescription & stats
     return false;
 }
 
-/// If `name` is the virtual `<parent>.null` null-map (from `IS NULL` rewritten by
-/// `optimize_functions_to_subcolumns`), return the parent column. A physical column
-/// literally named `foo.null` wins. A parent whose nested type owns a `null` subcolumn
-/// (e.g. `Nullable(JSON)`, where `json.null` is a `Dynamic` path) is excluded.
-std::optional<String> tryResolveNullMapParent(const ColumnsDescription & columns, const String & name)
+enum class VirtualSubcolumnKind
 {
-    static constexpr std::string_view suffix = ".null";
-    if (!name.ends_with(suffix) || columns.tryGet(name))
+    NullMap,
+    Size,
+};
+
+struct VirtualSubcolumn
+{
+    String parent_name;
+    VirtualSubcolumnKind kind;
+};
+
+/// Resolve top-level virtual subcolumns produced by `optimize_functions_to_subcolumns`:
+/// `<parent>.null` (`Nullable`), `<parent>.size` (`String`), or `<parent>.size0` (`Array`/`Map`).
+/// Physical columns with those names and nested subcolumns (such as `Nullable(JSON).null`
+/// or `Array(Array(T)).size1`) are rejected via `ColumnsDescription::tryGetColumnOrSubcolumn`
+/// and `IDataType::tryGetSubcolumnInfo`.
+std::optional<VirtualSubcolumn> tryResolveVirtualSubcolumn(const ColumnsDescription & columns, const ActionsDAG::Node & input)
+{
+    if (input.type != ActionsDAG::ActionType::INPUT || !input.result_type)
         return std::nullopt;
 
-    String parent = name.substr(0, name.size() - suffix.size());
-    const auto * parent_col = columns.tryGet(parent);
-    if (!parent_col || removeLowCardinalityAndNullable(parent_col->type)->hasSubcolumn("null"))
+    auto resolved = columns.tryGetColumnOrSubcolumn(GetColumnsOptions::All, input.result_name);
+    if (!resolved || !resolved->isSubcolumn())
         return std::nullopt;
-    return parent;
+
+    const String & parent = resolved->getNameInStorage();
+    if (!columns.hasPhysical(parent))
+        return std::nullopt;
+
+    const auto & parent_type = resolved->getTypeInStorage();
+    auto info = parent_type->tryGetSubcolumnInfo(resolved->getSubcolumnName());
+    if (!info || info->substreams_path.size() != 1)
+        return std::nullopt;
+
+    const auto & path = info->substreams_path;
+    if (WhichDataType(input.result_type).isUInt8()
+        && isNullableOrLowCardinalityNullable(parent_type)
+        && SerializationNullable::isNullMapSubcolumn(path))
+        return VirtualSubcolumn{parent, VirtualSubcolumnKind::NullMap};
+
+    if (WhichDataType(input.result_type).isUInt64()
+        && ((isString(parent_type) && SerializationString::isStringSizesSubcolumn(path))
+            || ((isArray(parent_type) || isMap(parent_type)) && SerializationArray::isArraySizesSubcolumn(path))))
+        return VirtualSubcolumn{parent, VirtualSubcolumnKind::Size};
+
+    return std::nullopt;
 }
 
-bool hasBasicStatsOnNullableType(const ColumnDescription & col)
-{
-    return col.statistics.types_to_desc.contains(StatisticsType::Basic)
-        && isNullableOrLowCardinalityNullable(col.type);
-}
-
-bool rejectsNullCountWitness(const KeyCondition & key_condition, const DataTypePtr & type)
+void checkCountOnlyWitness(
+    const KeyCondition & key_condition,
+    const DataTypePtr & type,
+    bool & rejects_all_default,
+    bool & rejects_no_default)
 {
     const DataTypes types{type};
-    const bool all_null_possible = key_condition.checkInHyperrectangle(
-        Hyperrectangle(1, Range(POSITIVE_INFINITY, true, POSITIVE_INFINITY, true)), types).can_be_true;
-    const bool no_null_possible = key_condition.checkInHyperrectangle(
-        Hyperrectangle(1, Range::createWholeUniverseWithoutNull()), types).can_be_true;
-    return !all_null_possible || !no_null_possible;
+    if (isNullableOrLowCardinalityNullable(type))
+    {
+        rejects_all_default = !key_condition.checkInHyperrectangle(
+            Hyperrectangle(1, Range(POSITIVE_INFINITY, true, POSITIVE_INFINITY, true)), types).can_be_true;
+        rejects_no_default = !key_condition.checkInHyperrectangle(
+            Hyperrectangle(1, Range::createWholeUniverseWithoutNull()), types).can_be_true;
+        return;
+    }
+
+    const Field default_field = getColumnDefaultField(type);
+    rejects_all_default = !key_condition.checkInHyperrectangle(
+        Hyperrectangle(1, Range(default_field)), types).can_be_true;
+    rejects_no_default = !key_condition.checkInHyperrectangle(
+        Hyperrectangle(1, Range::createLeftBounded(default_field, /*left_included=*/ false)), types).can_be_true;
 }
 
 bool isConstantZero(const ActionsDAG::Node & node)
 {
-    if (node.type != ActionsDAG::ActionType::COLUMN || !node.column)
-        return false;
-
-    const Field value = (*node.column)[0];
-    if (value.getType() == Field::Types::UInt64)
-        return value.safeGet<UInt64>() == 0;
-    if (value.getType() == Field::Types::Int64)
-        return value.safeGet<Int64>() == 0;
-    return false;
+    return node.type == ActionsDAG::ActionType::COLUMN && node.column && node.result_type
+        && isInteger(removeLowCardinality(node.result_type))
+        && node.column->isDefaultAt(0);
 }
 
-/// Collect top-level `AND` conjuncts testing a column's NULL-ness: a bare `<col>.null`
-/// input, `not(<col>.null)`, `<col>.null != 0` / `<col>.null = 0` (the
-/// `optimize_functions_to_subcolumns` rewrite of `isNull` / the complementary form),
-/// or `isNull(<col>)` / `isNotNull(<col>)` on a bare column.
-/// The constructor keeps only columns with `Basic` statistics on a nullable type, so a
-/// lone `IS NULL` that cannot prune does not load per-part statistics.
-void collectNullPredicates(
-    const ActionsDAG::Node & node,
-    const ColumnsDescription & columns,
-    std::vector<std::pair<String, bool>> & out)
+/// Match a single conjunction atom that `KeyCondition` cannot analyze on the parent column:
+/// virtual subcolumns produced by `optimize_functions_to_subcolumns` (`.null`, `.size`, `.size0`)
+/// and `empty`/`notEmpty` on `FixedString`/`Array`/`Map` (`KeyCondition` handles `String` directly).
+std::optional<StatisticsPartPruner::DefaultPredicate> tryMatchDefaultAtom(
+    const ActionsDAG::Node & node, const ColumnsDescription & columns)
 {
+    auto make_if_has_basic_stats = [&](const String & col_name, bool matches_default)
+        -> std::optional<StatisticsPartPruner::DefaultPredicate>
+    {
+        const auto * col = columns.tryGet(col_name);
+        if (!col || !col->statistics.types_to_desc.contains(StatisticsType::Basic))
+            return std::nullopt;
+        return StatisticsPartPruner::DefaultPredicate{col_name, matches_default};
+    };
+
     if (node.type == ActionsDAG::ActionType::INPUT)
     {
-        if (auto parent = tryResolveNullMapParent(columns, node.result_name))
-            out.emplace_back(*parent, true);
-        return;
+        if (auto subcol = tryResolveVirtualSubcolumn(columns, node); subcol && subcol->kind == VirtualSubcolumnKind::NullMap)
+            return make_if_has_basic_stats(subcol->parent_name, /*matches_default=*/ true);
+        return std::nullopt;
     }
 
     if (node.type != ActionsDAG::ActionType::FUNCTION || !node.function_base)
-        return;
+        return std::nullopt;
 
     const auto & name = node.function_base->getName();
-    if (name == "and")
+    if (node.children.size() == 1)
     {
-        for (const auto * child : node.children)
-            collectNullPredicates(*child, columns, out);
-        return;
-    }
-
-    if (node.children.size() == 1 && node.children.front()->type == ActionsDAG::ActionType::INPUT)
-    {
-        const String & arg_name = node.children.front()->result_name;
+        const auto & arg = *node.children.front();
         if (name == "not")
         {
-            if (auto parent = tryResolveNullMapParent(columns, arg_name))
-                out.emplace_back(*parent, false);
+            if (auto subcol = tryResolveVirtualSubcolumn(columns, arg); subcol && subcol->kind == VirtualSubcolumnKind::NullMap)
+                return make_if_has_basic_stats(subcol->parent_name, /*matches_default=*/ false);
+            return std::nullopt;
         }
-        else if (name == "isNull" || name == "isNotNull")
+
+        if ((name == "empty" || name == "notEmpty") && arg.type == ActionsDAG::ActionType::INPUT)
         {
-            out.emplace_back(arg_name, name == "isNull");
+            const auto * col = columns.tryGet(arg.result_name);
+            if (col && columns.hasPhysical(col->name)
+                && col->statistics.types_to_desc.contains(StatisticsType::Basic)
+                && !isNullableOrLowCardinalityNullable(col->type)
+                && arg.result_type && arg.result_type->equals(*col->type))
+            {
+                const WhichDataType which(removeLowCardinality(col->type));
+                if (which.isFixedString() || which.isArray() || which.isMap())
+                    return StatisticsPartPruner::DefaultPredicate{col->name, name == "empty"};
+            }
         }
-        return;
+        return std::nullopt;
     }
 
-    /// `isNull(col)` with `optimize_functions_to_subcolumns = 1` is rewritten to
-    /// `<col>.null != 0`. Only 0 qualifies: a NULL-map byte only has to be non-zero
-    /// to mean NULL. `= 0` is the complementary `IS NOT NULL` form.
-    if (node.children.size() == 2 && (name == "equals" || name == "notEquals"))
-    {
-        const ActionsDAG::Node * input = nullptr;
-        if (node.children[0]->type == ActionsDAG::ActionType::INPUT && isConstantZero(*node.children[1]))
-            input = node.children[0];
-        else if (node.children[1]->type == ActionsDAG::ActionType::INPUT && isConstantZero(*node.children[0]))
-            input = node.children[1];
+    if (node.children.size() != 2)
+        return std::nullopt;
 
-        if (input)
-        {
-            if (auto parent = tryResolveNullMapParent(columns, input->result_name))
-                out.emplace_back(*parent, name == "notEquals");
-        }
+    const auto * lhs = node.children[0];
+    const auto * rhs = node.children[1];
+    const ActionsDAG::Node * input = nullptr;
+    if (lhs->type == ActionsDAG::ActionType::INPUT && isConstantZero(*rhs))
+    {
+        if (name == "equals" || name == "notEquals" || name == "greater")
+            input = lhs;
+    }
+    else if (rhs->type == ActionsDAG::ActionType::INPUT && isConstantZero(*lhs))
+    {
+        if (name == "equals" || name == "notEquals" || name == "less")
+            input = rhs;
+    }
+
+    if (!input)
+        return std::nullopt;
+
+    auto subcol = tryResolveVirtualSubcolumn(columns, *input);
+    if (!subcol)
+        return std::nullopt;
+
+    if (subcol->kind == VirtualSubcolumnKind::NullMap)
+    {
+        if (name == "equals" || name == "notEquals")
+            return make_if_has_basic_stats(subcol->parent_name, name == "notEquals");
+        return std::nullopt;
+    }
+
+    /// `<col>.size` / `<col>.size0`: `= 0` matches default; `!= 0` and `> 0` reject default.
+    return make_if_has_basic_stats(subcol->parent_name, name == "equals");
+}
+
+void collectDefaultPredicates(
+    const ActionsDAG::Node & predicate,
+    const ColumnsDescription & columns,
+    VectorWithMemoryTracking<StatisticsPartPruner::DefaultPredicate> & out)
+{
+    for (const auto * atom : ActionsDAG::extractConjunctionAtoms(&predicate))
+    {
+        if (auto pred = tryMatchDefaultAtom(*atom, columns))
+            out.push_back(std::move(*pred));
     }
 }
 
@@ -277,7 +386,7 @@ StatisticsPartPruner::StatisticsPartPruner(const StorageMetadataPtr & metadata_,
         collectFloatColumnsUnderNegation(filter_node_, /*under_negation=*/ false, nan_unsafe_columns, visited_under_negation, visited);
     }
 
-    std::map<String, DataTypePtr> nullable_only_columns;
+    MapWithMemoryTracking<String, DataTypePtr> count_only_columns;
 
     for (const auto & name : filter_columns)
     {
@@ -291,38 +400,43 @@ StatisticsPartPruner::StatisticsPartPruner(const StorageMetadataPtr & metadata_,
                 stats_column_name_to_type_map[col->name] = col->type;
                 useless = false;
             }
-            else if (hasBasicStatsOnNullableType(*col))
+            else if (col->statistics.types_to_desc.contains(StatisticsType::Basic)
+                && (isNullableOrLowCardinalityNullable(col->type) || hasDefaultCountDomainMinimum(col->type)))
             {
-                nullable_only_columns[col->name] = col->type;
+                count_only_columns[col->name] = col->type;
             }
         }
     }
 
-    std::vector<std::pair<String, bool>> collected_null_predicates;
-    collectNullPredicates(*filter_dag.predicate, columns, collected_null_predicates);
-    for (const auto & pred : collected_null_predicates)
-    {
-        const auto * col = columns.tryGet(pred.first);
-        if (!col || !hasBasicStatsOnNullableType(*col))
-            continue;
-
-        null_predicates.push_back(pred);
-        used_column_names.insert(pred.first);
+    collectDefaultPredicates(*filter_dag.predicate, columns, default_predicates);
+    if (!default_predicates.empty())
         useless = false;
-    }
 
-    /// Keep a nullable-only column only when it can exclude all-NULL or no-NULL parts by itself.
-    for (const auto & [col_name, col_type] : nullable_only_columns)
+    /// Keep a count-only column only when it can exclude all-default or no-default parts by itself.
+    for (const auto & [col_name, col_type] : count_only_columns)
     {
         NamesAndTypesList one_col;
         one_col.emplace_back(col_name, col_type);
         KeyCondition * key_condition = getKeyConditionForEstimates(one_col, /*record_used_columns=*/ false);
-        if (!key_condition || !rejectsNullCountWitness(*key_condition, col_type))
-            continue;
 
-        stats_column_name_to_type_map[col_name] = col_type;
-        used_column_names.insert(col_name);
-        useless = false;
+        bool rejects_all_default = false;
+        bool rejects_no_default = false;
+        if (key_condition)
+            checkCountOnlyWitness(*key_condition, col_type, rejects_all_default, rejects_no_default);
+
+        if (rejects_all_default || rejects_no_default)
+        {
+            stats_column_name_to_type_map[col_name] = col_type;
+            useless = false;
+        }
+
+        /// For non-prefix `String` predicates (`LIKE '%x%'`, `endsWith`, `position`) that `KeyCondition`
+        /// does not narrow, fall back to `filterRejectsEmptyString` to prune all-empty parts.
+        if (!rejects_all_default && isString(col_type) && filterRejectsEmptyString(*filter_dag.dag, col_name))
+        {
+            default_predicates.push_back({col_name, /*matches_default=*/ false});
+            useless = false;
+        }
     }
 }
 
@@ -331,8 +445,8 @@ NameSet StatisticsPartPruner::getRequiredColumns() const
     NameSet result;
     for (const auto & [col_name, _] : stats_column_name_to_type_map)
         result.insert(col_name);
-    for (const auto & [col_name, _] : null_predicates)
-        result.insert(col_name);
+    for (const auto & pred : default_predicates)
+        result.insert(pred.column_name);
     return result;
 }
 
@@ -340,9 +454,23 @@ KeyCondition * StatisticsPartPruner::getKeyConditionForEstimates(const NamesAndT
 {
     const auto column_names = columns.getNames();
 
+    auto record_columns = [&](const KeyCondition * key_condition_ptr)
+    {
+        if (!record_used_columns || !key_condition_ptr)
+            return;
+        for (size_t col_idx : key_condition_ptr->getUsedColumns())
+        {
+            if (col_idx < column_names.size())
+                used_column_names.insert(column_names[col_idx]);
+        }
+    };
+
     auto it = key_condition_cache.find(column_names);
     if (it != key_condition_cache.end())
+    {
+        record_columns(it->second.get());
         return it->second.get();
+    }
 
     ActionsDAG actions_dag(columns);
     auto expression = std::make_shared<ExpressionActions>(std::move(actions_dag));
@@ -367,35 +495,29 @@ KeyCondition * StatisticsPartPruner::getKeyConditionForEstimates(const NamesAndT
     cached_key_condition = std::move(new_key_condition);
     auto * key_condition_ptr = cached_key_condition.get();
 
-    if (record_used_columns)
-    {
-        for (size_t col_idx : key_condition_ptr->getUsedColumns())
-        {
-            if (col_idx < column_names.size())
-                used_column_names.insert(column_names[col_idx]);
-        }
-    }
-
+    record_columns(key_condition_ptr);
     return key_condition_ptr;
 }
 
 BoolMask StatisticsPartPruner::checkPartCanMatch(const Estimates & estimates)
 {
-    for (const auto & [column, is_null] : null_predicates)
+    for (const auto & pred : default_predicates)
     {
-        auto est_it = estimates.find(column);
+        auto est_it = estimates.find(pred.column_name);
         if (est_it == estimates.end())
             continue;
 
         const Estimate & estimate = est_it->second;
-        if (!estimate.estimated_null_count.has_value() || estimate.rows_count == 0
-            || *estimate.estimated_null_count > estimate.rows_count)
+        if (!estimate.estimated_default_count.has_value() || estimate.rows_count == 0
+            || *estimate.estimated_default_count > estimate.rows_count)
             continue;
 
-        if (is_null && *estimate.estimated_null_count == 0)
+        if ((pred.matches_default && *estimate.estimated_default_count == 0)
+            || (!pred.matches_default && *estimate.estimated_default_count == estimate.rows_count))
+        {
+            used_column_names.insert(pred.column_name);
             return {false, true};
-        if (!is_null && *estimate.estimated_null_count == estimate.rows_count)
-            return {false, true};
+        }
     }
 
     /// Use only columns that are both in filter and have estimates
@@ -418,7 +540,7 @@ BoolMask StatisticsPartPruner::checkPartCanMatch(const Estimates & estimates)
 
     for (const auto & [col_name, col_type] : columns)
     {
-        auto range = createRangeFromEstimate(estimates.at(col_name), isNullableOrLowCardinalityNullable(col_type));
+        auto range = createRangeFromEstimate(estimates.at(col_name), col_type);
 
         if (range.has_value())
             hyperrectangle.push_back(std::move(*range));

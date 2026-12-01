@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Common/VectorWithMemoryTracking.h>
 #include <Core/Names.h>
 #include <Storages/MergeTree/KeyCondition.h>
 #include <Storages/Statistics/Statistics.h>
@@ -7,14 +8,24 @@
 namespace DB
 {
 
-/// Part pruner based on column statistics (min/max and NULL count from `Basic` statistics,
-/// plus the deprecated `MinMax` statistics).
+/// Part pruner based on column statistics (min/max, NULL count, and default count from `Basic`
+/// statistics, plus the deprecated `MinMax` statistics).
 /// Similar to PartitionPruner but uses per-column statistics instead of partition keys.
 /// When usable statistics are available for columns used in the filter condition,
 /// this pruner can skip entire parts where the column ranges don't overlap with the query condition.
 class StatisticsPartPruner
 {
 public:
+    struct DefaultPredicate
+    {
+        String column_name;
+        /// `true`: requires the column to equal its default (`NULL` for `Nullable`, empty for
+        /// `String`/`FixedString`/`Array`/`Map`), so `default_count == 0` prunes the part.
+        /// `false`: requires the column not to equal its default, so `default_count == rows_count`
+        /// prunes the part.
+        bool matches_default;
+    };
+
     StatisticsPartPruner(const StorageMetadataPtr & metadata, const ActionsDAG::Node & filter_node, ContextPtr context);
 
     /// Check if the part can potentially match the filter condition based on statistics.
@@ -23,7 +34,7 @@ public:
     ///   - can_be_false: whether any rows in the part might not satisfy the condition
     BoolMask checkPartCanMatch(const Estimates & estimates);
 
-    /// Returns true if no columns with MinMax statistics are used in the filter, then all parts will match.
+    /// Returns true if no columns with usable statistics are used in the filter, then all parts will match.
     [[nodiscard]] bool isUseless() const { return useless; }
 
     /// Get the list of column names used in the filter condition that have statistics.
@@ -39,7 +50,7 @@ private:
     /// Cache key_condition by column names to avoid recreating them for each part.
     std::unordered_map<Names, std::unique_ptr<KeyCondition>, NamesHash> key_condition_cache;
 
-    std::vector<std::pair<String, bool>> null_predicates;
+    VectorWithMemoryTracking<DefaultPredicate> default_predicates;
 
     const ActionsDAGWithInversionPushDown filter_dag;
     const ContextPtr context;

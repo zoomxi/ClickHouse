@@ -1,0 +1,54 @@
+String size subcolumn
+1	1
+1003
+1	1
+2330
+String KeyCondition and filterRejectsEmptyString
+1	1
+1003
+1	1
+2330
+1	1
+110
+1	1
+300
+String predicates that cannot prune
+1
+1
+1
+LowCardinality(String)
+1	1
+103
+1	1
+10
+FixedString(4)
+1	1
+103
+1	1
+230
+103
+Array and Map
+1	1
+103
+1	1
+230
+1	1
+10
+1	1
+103
+1	1
+230
+1	1
+10
+Nullable(String) and DDL DEFAULT
+30
+30
+3
+230
+Subcolumn shadowing
+3
+10
+3
+10
+Unmaterialized statistics key
+1	1	1
